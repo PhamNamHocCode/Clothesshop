@@ -1,0 +1,225 @@
+# Đặc tả Unit Test — Payments & Statistics
+
+> **Phạm vi**: `PaymentService` và `StatisticService`
+> **Framework**: Jest + NestJS Testing utilities
+> **Chiến lược mock**: Mock `PrismaService` và `PayOS` SDK bằng `jest.fn()`
+
+---
+
+## 1. PaymentService
+
+### Thiết lập chung (beforeEach)
+
+```typescript
+// Mock PrismaService
+const mockPrisma = {
+    payment: {
+        findFirst: jest.fn(),
+        findUnique: jest.fn(),
+        findMany: jest.fn(),
+        count: jest.fn(),
+        update: jest.fn(),
+    },
+    order: { findFirst: jest.fn() },
+    $transaction: jest.fn(),
+};
+
+// Mock PayOS SDK
+const mockPayos = {
+    paymentRequests: {
+        create: jest.fn(),
+        cancel: jest.fn(),
+        get: jest.fn(),
+    },
+    webhooks: { verify: jest.fn() },
+};
+```
+
+---
+
+### 1.1 `getPaymentByOrderId(orderId: number)`
+
+**Mục đích**: Trả về bản ghi `Payment` kèm thông tin `order.user` cho một đơn hàng.
+
+| # | Tên test | Đầu vào | Mock setup | Kết quả kỳ vọng |
+|---|---|---|---|---|
+| 1 | Trả về payment khi tìm thấy | `orderId = 1` | `prisma.payment.findFirst` → payment object | Trả về đúng payment object |
+| 2 | Ném `NotFoundException` khi không tìm thấy | `orderId = 999` | `prisma.payment.findFirst` → `null` | Throw `NotFoundException('Payment not found')` |
+
+**Điều kiện query**:
+- `where: { orderId, isDeleted: false }`
+- `include: { order: { include: { user: { select: { id, username, email } } } } }`
+
+---
+
+### 1.2 `createPaymentLink(dto: CreatePaymentLinkDto)`
+
+**Mục đích**: Tạo liên kết thanh toán PayOS cho order có phương thức `BANK_TRANSFER` và trạng thái `PENDING`.
+
+| # | Tên test | Đầu vào | Mock setup | Kết quả kỳ vọng |
+|---|---|---|---|---|
+| 1 | Tạo link thành công | `{ orderId: 1 }` | `order.findFirst` → order hợp lệ; `payos.paymentRequests.create` → `{ checkoutUrl, qrCode }` | Trả về `{ paymentUrl, qrCode, orderId, amount }` |
+| 2 | Ném `NotFoundException` khi order không tồn tại | `{ orderId: 999 }` | `order.findFirst` → `null` | Throw `NotFoundException('Order not found')` |
+| 3 | Ném `BadRequestException` khi order không có payment | `{ orderId: 1 }` | `order.findFirst` → order với `payment: null` | Throw `BadRequestException('Payment not found for this order')` |
+| 4 | Ném `BadRequestException` khi payment.method ≠ BANK_TRANSFER | `{ orderId: 1 }` | `order.payment.method = 'COD'` | Throw `BadRequestException('Payment method must be BANK_TRANSFER')` |
+| 5 | Ném `BadRequestException` khi payment.status ≠ PENDING | `{ orderId: 1 }` | `order.payment.status = 'PAID'` | Throw `BadRequestException('Payment has already been processed')` |
+| 6 | Ném `BadRequestException` khi PayOS SDK lỗi | `{ orderId: 1 }` | `payos.paymentRequests.create` → throw Error | Throw `BadRequestException('Failed to create payment link: ...')` |
+
+**Cấu trúc dữ liệu mock order hợp lệ**:
+```typescript
+{
+    id: 1,
+    totalPrice: 50000,
+    payment: { method: 'BANK_TRANSFER', status: 'PENDING' },
+    items: [{ productName: 'Ao Thun', quantity: 1, price: 50000 }],
+}
+```
+
+---
+
+### 1.3 `handlePayOSWebhook(dto: PayOSWebhookDto)`
+
+**Mục đích**: Xử lý webhook callback từ PayOS — xác thực chữ ký, kiểm tra số tiền, cập nhật payment và order trong một transaction.
+
+| # | Tên test | Đầu vào | Mock setup | Kết quả kỳ vọng |
+|---|---|---|---|---|
+| 1 | Xử lý webhook thành công | `dto` hợp lệ với `code = '00'` | `webhooks.verify` → webhookData; `payment.findFirst` → payment PENDING; `$transaction` → ok | Trả về `{ message: 'Payment processed successfully', orderId }` |
+| 2 | Ném `BadRequestException` khi verify signature thất bại | dto bất kỳ | `webhooks.verify` → throw Error | Throw `BadRequestException('Invalid webhook signature: ...')` |
+| 3 | Ném `BadRequestException` khi `dto.code ≠ '00'` | `dto.code = '99'` | verify thành công | Throw `BadRequestException('Payment failed with code: 99')` |
+| 4 | Ném `NotFoundException` khi không tìm thấy payment | dto hợp lệ | `payment.findFirst` → `null` | Throw `NotFoundException('Payment not found')` |
+| 5 | Ném `BadRequestException` khi số tiền không khớp | dto hợp lệ | `payment.amount = 50000`; `webhookData.amount = 99999` | Throw `BadRequestException('Payment amount mismatch')` |
+| 6 | Trả về thông báo nếu payment đã là PAID | dto hợp lệ | `payment.status = 'PAID'` | Trả về `{ message: 'Payment already processed' }` (không gọi `$transaction`) |
+| 7 | Gọi `$transaction` cập nhật cả payment lẫn order | dto hợp lệ | payment.status = 'PENDING'; số tiền khớp | `$transaction` được gọi; payment.status → `PAID`; order.status → `PROCESSED` |
+
+---
+
+### 1.4 `confirmPayment(dto: ConfirmPaymentDto)`
+
+**Mục đích**: Xác nhận thanh toán thủ công (COD hoặc admin), cập nhật status và order nếu order đang PENDING.
+
+| # | Tên test | Đầu vào | Mock setup | Kết quả kỳ vọng |
+|---|---|---|---|---|
+| 1 | Xác nhận thành công, cập nhật order | `{ paymentId: 1, transactionId: 'TXN-001' }` | payment `PENDING`; `order.status = 'PENDING'` | Gọi `$transaction`; cả payment và order được cập nhật |
+| 2 | Xác nhận thành công, không cập nhật order (order đã PROCESSED) | `{ paymentId: 1 }` | payment `PENDING`; `order.status = 'PROCESSED'` | Gọi `$transaction`; chỉ payment được cập nhật |
+| 3 | Ném `NotFoundException` khi payment không tồn tại | `{ paymentId: 999 }` | `payment.findUnique` → `null` | Throw `NotFoundException('Payment not found')` |
+| 4 | Ném `BadRequestException` khi payment đã PAID | `{ paymentId: 1 }` | `payment.status = 'PAID'` | Throw `BadRequestException('Payment has already been confirmed')` |
+
+---
+
+### 1.5 `cancelPayment(paymentId: number)`
+
+**Mục đích**: Huỷ payment, đặt status thành `FAILED`. Nếu là BANK_TRANSFER thì gọi PayOS để huỷ link.
+
+| # | Tên test | Đầu vào | Mock setup | Kết quả kỳ vọng |
+|---|---|---|---|---|
+| 1 | Huỷ thành công với COD | `paymentId = 1` | `payment.method = 'COD'`, `status = 'PENDING'` | `payment.update` được gọi với `status: FAILED`; PayOS không được gọi |
+| 2 | Huỷ thành công với BANK_TRANSFER (PayOS OK) | `paymentId = 1` | `payment.method = 'BANK_TRANSFER'`; `payos.cancel` → ok | `payos.paymentRequests.cancel` được gọi; payment.status → `FAILED` |
+| 3 | Vẫn huỷ thành công dù PayOS throw lỗi | `paymentId = 1` | `payment.method = 'BANK_TRANSFER'`; `payos.cancel` → throw Error | Lỗi được bỏ qua; payment.status → `FAILED` |
+| 4 | Ném `NotFoundException` khi payment không tồn tại | `paymentId = 999` | `payment.findUnique` → `null` | Throw `NotFoundException('Payment not found')` |
+| 5 | Ném `BadRequestException` khi payment đã PAID | `paymentId = 1` | `payment.status = 'PAID'` | Throw `BadRequestException('Cannot cancel paid payment')` |
+
+---
+
+### 1.6 `getPaymentHistory(filter: FilterPaymentsDto)`
+
+**Mục đích**: Trả về danh sách payment có phân trang và lọc theo `status`, `fromDate`, `toDate`.
+
+| # | Tên test | Đầu vào | Mock setup | Kết quả kỳ vọng |
+|---|---|---|---|---|
+| 1 | Trả về tất cả payment, không filter | `{}` | `count` → 5; `findMany` → [p1..p5] | `{ data: [...], meta: { total: 5, page: 1, limit: 10, totalPages: 1 } }` |
+| 2 | Lọc theo status | `{ status: 'PAID' }` | `count` → 2; `findMany` → [p1,p2] | Trả về 2 payment; `where.status = 'PAID'` được truyền vào Prisma |
+| 3 | Lọc theo khoảng thời gian | `{ fromDate: '2026-01-01', toDate: '2026-01-31' }` | `count` → 1; `findMany` → [p1] | `where.createdAt.gte` và `where.createdAt.lte` được set đúng |
+| 4 | Lọc chỉ có fromDate | `{ fromDate: '2026-01-01' }` | `count` → 3; `findMany` → [p1..p3] | Chỉ `where.createdAt.gte` được set; không có `lte` |
+| 5 | Phân trang đúng | `{ page: 2, limit: 5 }` | `count` → 12; `findMany` → [p6..p10] | `skip = 5, take = 5`; `meta.totalPages = 3` |
+| 6 | Trả về mảng rỗng khi không có data | `{}` | `count` → 0; `findMany` → `[]` | `{ data: [], meta: { total: 0, totalPages: 0 } }` |
+
+---
+
+### 1.7 `checkPaymentStatus(orderId: number)`
+
+**Mục đích**: Trả về trạng thái payment local (COD) hoặc đồng bộ với PayOS (BANK_TRANSFER).
+
+| # | Tên test | Đầu vào | Mock setup | Kết quả kỳ vọng |
+|---|---|---|---|---|
+| 1 | COD — chỉ trả về local status | `orderId = 1` | `payment.method = 'COD'`, `status = 'PENDING'` | `{ orderId, status: 'PENDING', message: 'COD payment, manual confirmation required' }` |
+| 2 | BANK_TRANSFER — trả về cả local và PayOS status | `orderId = 1` | `payment.method = 'BANK_TRANSFER'`; `payos.get` → `{ status, amount, amountPaid, transactions }` | `{ orderId, localStatus, payosStatus, amount, amountPaid, transactions }` |
+| 3 | Ném `NotFoundException` khi payment không tồn tại | `orderId = 999` | `payment.findFirst` → `null` | Throw `NotFoundException('Payment not found')` |
+| 4 | Ném `BadRequestException` khi PayOS SDK lỗi | `orderId = 1` | `payment.method = 'BANK_TRANSFER'`; `payos.get` → throw Error | Throw `BadRequestException('Failed to check payment status: ...')` |
+
+---
+
+## 2. StatisticService
+
+### Thiết lập chung (beforeEach)
+
+```typescript
+const mockPrisma = {
+    order: {
+        findMany: jest.fn(),
+        groupBy: jest.fn(),
+    },
+    orderItem: {
+        findMany: jest.fn(),
+    },
+};
+```
+
+> **Lưu ý**: `buildDateFilter` là private — kiểm tra gián tiếp qua 3 hàm public.
+
+---
+
+### 2.1 `getRevenueStats(filter: StatisticFilterDto)`
+
+**Mục đích**: Tính tổng doanh thu, số đơn DELIVERED, và giá trị đơn hàng trung bình. Chỉ tính đơn có `status = DELIVERED`.
+
+| # | Tên test | Đầu vào | Mock setup | Kết quả kỳ vọng |
+|---|---|---|---|---|
+| 1 | Tính đúng khi có nhiều đơn | `{}` | `findMany` → `[{ totalPrice: 30000 }, { totalPrice: 20000 }]` | `{ totalRevenue: 50000, totalDeliveredOrders: 2, averageOrderValue: 25000 }` |
+| 2 | Trả về 0 khi không có đơn | `{}` | `findMany` → `[]` | `{ totalRevenue: 0, totalDeliveredOrders: 0, averageOrderValue: 0 }` |
+| 3 | Làm tròn giá trị trung bình | `{}` | `findMany` → `[{ totalPrice: 10000 }, { totalPrice: 20000 }, { totalPrice: 5000 }]` | `averageOrderValue = Math.round(35000/3) = 11667` |
+| 4 | Truyền đúng `where.status = DELIVERED` tới Prisma | `{}` | `findMany` → `[]` | `order.findMany` được gọi với `where.status = 'DELIVERED'` |
+| 5 | Áp dụng filter ngày tháng vào query | `{ fromDate: '2026-01-01', toDate: '2026-01-31' }` | `findMany` → `[]` | `order.findMany` được gọi với `where.createdAt.gte` và `where.createdAt.lte` |
+| 6 | Chỉ filter fromDate | `{ fromDate: '2026-01-01' }` | `findMany` → `[]` | `where.createdAt.gte` được set; không có `lte` |
+| 7 | Chỉ filter toDate | `{ toDate: '2026-12-31' }` | `findMany` → `[]` | `where.createdAt.lte` được set; không có `gte` |
+
+---
+
+### 2.2 `getOrderStats(filter: StatisticFilterDto)`
+
+**Mục đích**: Tổng số đơn hàng và phân nhóm theo trạng thái.
+
+| # | Tên test | Đầu vào | Mock setup | Kết quả kỳ vọng |
+|---|---|---|---|---|
+| 1 | Trả về đúng countByStatus và totalOrders | `{}` | `groupBy` → `[{ status: 'DELIVERED', _count: { id: 4 } }, { status: 'PENDING', _count: { id: 1 } }]` | `{ totalOrders: 5, countByStatus: { DELIVERED: 4, PENDING: 1 } }` |
+| 2 | Trả về 0 khi không có đơn | `{}` | `groupBy` → `[]` | `{ totalOrders: 0, countByStatus: {} }` |
+| 3 | Tất cả status trong enum đều hiển thị nếu có data | `{}` | `groupBy` → 5 rows (mọi status) | `countByStatus` chứa đủ 5 keys |
+| 4 | Áp dụng filter ngày tháng | `{ fromDate: '2026-01-01' }` | `groupBy` → `[]` | `order.groupBy` được gọi với `where.createdAt.gte` |
+
+---
+
+### 2.3 `getTopSellingProducts(filter: StatisticFilterDto)`
+
+**Mục đích**: Sản phẩm bán chạy nhất theo số lượng, chỉ tính từ đơn DELIVERED, giới hạn số kết quả theo `limit`.
+
+| # | Tên test | Đầu vào | Mock setup | Kết quả kỳ vọng |
+|---|---|---|---|---|
+| 1 | Sắp xếp đúng theo quantity giảm dần | `{}` | `findMany` → `[{ productName: 'A', quantity: 3, price: 1000 }, { productName: 'B', quantity: 5, price: 2000 }]` | `topProducts[0].productName = 'B'` (quantity 5 > 3) |
+| 2 | Gộp đúng sản phẩm trùng tên | `{}` | `findMany` → `[{ productName: 'A', qty: 2, price: 1000 }, { productName: 'A', qty: 3, price: 1000 }]` | `{ productName: 'A', totalQuantity: 5, totalRevenue: 5000 }` |
+| 3 | Giới hạn kết quả theo limit | `{ limit: 2 }` | `findMany` → 5 sản phẩm khác nhau | Trả về đúng 2 sản phẩm đầu |
+| 4 | Trả về mảng rỗng khi không có đơn DELIVERED | `{}` | `findMany` → `[]` | `{ topProducts: [] }` |
+| 5 | Tính đúng totalRevenue = price × quantity | `{}` | `[{ productName: 'X', quantity: 3, price: 15000 }]` | `totalRevenue = 45000` |
+| 6 | Làm tròn totalRevenue | `{}` | `[{ productName: 'X', quantity: 3, price: 10001 }]` | `totalRevenue = Math.round(30003) = 30003` |
+| 7 | Filter theo ngày — truyền đúng `where` tới Prisma | `{ fromDate: '2026-01-01' }` | `findMany` → `[]` | `orderItem.findMany` được gọi với `order.createdAt.gte` |
+| 8 | Default limit = 10 khi không truyền | `{}` | `findMany` → 15 items khác nhau | Trả về tối đa 10 sản phẩm |
+
+---
+
+## Ghi chú chung
+
+| Hạng mục | Ghi chú |
+|---|---|
+| **PayOS SDK** | Inject qua constructor, dùng `jest.spyOn` hoặc thay thế trực tiếp trong test module |
+| **`$transaction`** | Mock với `jest.fn().mockImplementation(cb => cb(mockPrisma))` để thực thi callback |
+| **Enum** | Import `PaymentStatus`, `OrderStatus` từ `generated/prisma/enums` để dùng đúng giá trị |
+| **Số thập phân** | `totalPrice` / `amount` trong Prisma là `Decimal` → ép kiểu `Number(...)` trước khi so sánh |
+| **`buildDateFilter`** | Là private method → kiểm tra gián tiếp thông qua các public method |

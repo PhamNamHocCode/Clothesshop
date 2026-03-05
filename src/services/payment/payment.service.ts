@@ -1,49 +1,35 @@
-import { Injectable, BadRequestException, NotFoundException } from "@nestjs/common";
+import { Injectable, BadRequestException, NotFoundException, Inject, Logger } from "@nestjs/common";
 import { PrismaService } from "@services/prisma/prisma.service";
 import { IPaymentService } from "./payment.service.interface";
 import { CreatePaymentLinkDto } from "@dto/payment/create-payment-link.dto";
 import { ConfirmPaymentDto } from "@dto/payment/confirm-payment.dto";
 import { PayOSWebhookDto } from "@dto/payment/payos-webhook.dto";
 import { FilterPaymentsDto } from "@dto/payment/filter-payments.dto";
-import { PaymentStatus, OrderStatus } from "generated/prisma/enums";
+import { PaymentStatus, PaymentMethod, OrderStatus } from "generated/prisma/enums";
 import { PayOS } from "@payos/node";
 
 @Injectable()
 export class PaymentService implements IPaymentService {
-    private readonly payos: PayOS;
+    private readonly logger = new Logger(PaymentService.name);
     private readonly PAYOS_RETURN_URL: string;
     private readonly PAYOS_CANCEL_URL: string;
 
-    constructor(private readonly prisma: PrismaService) {
-        console.log('PayOS Credentials Check:');
-        console.log('- CLIENT_ID:', process.env.PAYOS_CLIENT_ID ? 'EXISTS' : 'MISSING');
-        console.log('- API_KEY:', process.env.PAYOS_API_KEY ? 'EXISTS' : 'MISSING');
-        console.log('- CHECKSUM_KEY:', process.env.PAYOS_CHECKSUM_KEY ? 'EXISTS' : 'MISSING');
-
-        this.payos = new PayOS({
-            clientId: process.env.PAYOS_CLIENT_ID || '',
-            apiKey: process.env.PAYOS_API_KEY || '',
-            checksumKey: process.env.PAYOS_CHECKSUM_KEY || '',
-        });
-        this.PAYOS_RETURN_URL = process.env.PAYOS_RETURN_URL || 'http://localhost:3000/payment/success';
-        this.PAYOS_CANCEL_URL = process.env.PAYOS_CANCEL_URL || 'http://localhost:3000/payment/cancel';
+    constructor(
+        private readonly prisma: PrismaService,
+        @Inject("PAYOS_CLIENT") private readonly payos: PayOS,
+    ) {
+        this.PAYOS_RETURN_URL = process.env.PAYOS_RETURN_URL || "http://localhost:3000/payment/success";
+        this.PAYOS_CANCEL_URL = process.env.PAYOS_CANCEL_URL || "http://localhost:3000/payment/cancel";
     }
 
     async getPaymentByOrderId(orderId: number) {
         const payment = await this.prisma.payment.findFirst({
-            where: {
-                orderId,
-                isDeleted: false,
-            },
+            where: { orderId, isDeleted: false },
             include: {
                 order: {
                     include: {
                         user: {
-                            select: {
-                                id: true,
-                                username: true,
-                                email: true,
-                            },
+                            select: { id: true, username: true, email: true },
                         },
                     },
                 },
@@ -51,7 +37,7 @@ export class PaymentService implements IPaymentService {
         });
 
         if (!payment) {
-            throw new NotFoundException('Payment not found');
+            throw new NotFoundException("Payment not found");
         }
 
         return payment;
@@ -60,10 +46,7 @@ export class PaymentService implements IPaymentService {
     async createPaymentLink(dto: CreatePaymentLinkDto) {
         const order = await this.prisma.order.findFirst({
             where: { id: dto.orderId },
-            include: {
-                payment: true,
-                items: true,
-            },
+            include: { payment: true, items: true },
         });
 
         if (!order) {
@@ -74,7 +57,7 @@ export class PaymentService implements IPaymentService {
             throw new BadRequestException("Payment not found for this order");
         }
 
-        if (order.payment.method !== "BANK_TRANSFER") {
+        if (order.payment.method !== PaymentMethod.BANK_TRANSFER) {
             throw new BadRequestException("Payment method must be BANK_TRANSFER");
         }
 
@@ -98,8 +81,6 @@ export class PaymentService implements IPaymentService {
                 items,
             };
 
-            console.log('Creating PayOS payment link with data:', JSON.stringify(paymentData, null, 2));
-
             const paymentLink = await this.payos.paymentRequests.create(paymentData);
 
             return {
@@ -109,32 +90,23 @@ export class PaymentService implements IPaymentService {
                 amount: order.totalPrice,
             };
         } catch (error) {
-            console.error('PayOS error details:', error);
+            this.logger.error("Failed to create PayOS payment link", error.stack);
             throw new BadRequestException(`Failed to create payment link: ${error.message || JSON.stringify(error)}`);
         }
     }
 
     async handlePayOSWebhook(webhookBody: PayOSWebhookDto) {
-        // Verify webhook signature using the PayOS SDK
+        // Verify webhook signature — throws if invalid or payment was not successful
         let webhookData;
         try {
             webhookData = await this.payos.webhooks.verify(webhookBody);
         } catch (error) {
-            throw new BadRequestException(`Invalid webhook signature: ${error.message || error}`);
-        }
-
-        if (webhookBody.code !== "00") {
-            throw new BadRequestException(`Payment failed with code: ${webhookBody.code}`);
+            throw new BadRequestException(`Webhook verification failed: ${error.message}`);
         }
 
         const payment = await this.prisma.payment.findFirst({
-            where: {
-                orderId: webhookData.orderCode,
-                isDeleted: false,
-            },
-            include: {
-                order: true,
-            },
+            where: { orderId: webhookData.orderCode, isDeleted: false },
+            include: { order: true },
         });
 
         if (!payment) {
@@ -145,8 +117,9 @@ export class PaymentService implements IPaymentService {
             throw new BadRequestException("Payment amount mismatch");
         }
 
-        if (payment.status == PaymentStatus.PAID) {
-            return { message: "Payment already processed" }
+        // Ignore duplicate webhook calls for already-paid orders
+        if (payment.status === PaymentStatus.PAID) {
+            return { message: "Payment already processed" };
         }
 
         await this.prisma.$transaction(async (tx) => {
@@ -161,34 +134,25 @@ export class PaymentService implements IPaymentService {
 
             await tx.order.update({
                 where: { id: payment.orderId },
-                data: {
-                    status: OrderStatus.PROCESSED,
-                },
+                data: { status: OrderStatus.PROCESSED },
             });
         });
 
-        return {
-            message: "Payment processed successfully",
-            orderId: payment.orderId,
-        };
+        return { message: "Payment processed successfully", orderId: payment.orderId };
     }
 
-    // Manual payment confirmation — used for COD or admin override
+    // Manual confirmation for COD orders or admin override
     async confirmPayment(dto: ConfirmPaymentDto) {
-        const payment = await this.prisma.payment.findUnique({
-            where: {
-                id: dto.paymentId
-            },
-            include: {
-                order: true
-            },
+        const payment = await this.prisma.payment.findFirst({
+            where: { id: dto.paymentId, isDeleted: false },
+            include: { order: true },
         });
 
         if (!payment) {
             throw new NotFoundException("Payment not found");
         }
 
-        if (payment.status == PaymentStatus.PAID) {
+        if (payment.status === PaymentStatus.PAID) {
             throw new BadRequestException("Payment has already been confirmed");
         }
 
@@ -202,39 +166,35 @@ export class PaymentService implements IPaymentService {
                 },
             });
 
-            if (payment.order.status == OrderStatus.PENDING) {
+            if (payment.order.status === OrderStatus.PENDING) {
                 await tx.order.update({
                     where: { id: payment.orderId },
-                    data: {
-                        status: OrderStatus.PROCESSED,
-                    },
+                    data: { status: OrderStatus.PROCESSED },
                 });
             }
         });
 
         return this.prisma.payment.findUnique({
             where: { id: payment.id },
-            include: {
-                order: true,
-            },
+            include: { order: true },
         });
     }
 
     async cancelPayment(paymentId: number) {
-        const payment = await this.prisma.payment.findUnique({
-            where: { id: paymentId },
+        const payment = await this.prisma.payment.findFirst({
+            where: { id: paymentId, isDeleted: false },
         });
 
         if (!payment) {
             throw new NotFoundException("Payment not found");
         }
 
-        if (payment.status == PaymentStatus.PAID) {
-            throw new BadRequestException("Cannot cancel paid payment")
+        if (payment.status === PaymentStatus.PAID) {
+            throw new BadRequestException("Cannot cancel paid payment");
         }
 
-        // For BANK_TRANSFER, cancel the outstanding payment link on PayOS
-        if (payment.method === "BANK_TRANSFER") {
+        // For bank transfer, also cancel the payment link on PayOS
+        if (payment.method === PaymentMethod.BANK_TRANSFER) {
             try {
                 await this.payos.paymentRequests.cancel(payment.orderId);
             } catch {
@@ -244,18 +204,14 @@ export class PaymentService implements IPaymentService {
 
         return this.prisma.payment.update({
             where: { id: paymentId },
-            data: {
-                status: PaymentStatus.FAILED,
-            },
+            data: { status: PaymentStatus.CANCELLED },
         });
     }
 
     async getPaymentHistory(filter: FilterPaymentsDto) {
         const { status, fromDate, toDate, page = 1, limit = 10 } = filter;
 
-        const where: any = {
-            isDeleted: false,
-        };
+        const where: any = { isDeleted: false };
 
         if (status) {
             where.status = status;
@@ -263,37 +219,28 @@ export class PaymentService implements IPaymentService {
 
         if (fromDate || toDate) {
             where.createdAt = {};
-
-            if (fromDate) {
-                where.createdAt.gte = new Date(fromDate);
-            }
-
-            if (toDate) {
-                where.createdAt.lte = new Date(toDate);
-            }
+            if (fromDate) where.createdAt.gte = new Date(fromDate);
+            if (toDate) where.createdAt.lte = new Date(toDate);
         }
 
-        const total = await this.prisma.payment.count({ where });
-
-        const payments = await this.prisma.payment.findMany({
-            where,
-            skip: (page - 1) * limit,
-            take: limit,
-            orderBy: { createdAt: "desc" },
-            include: {
-                order: {
-                    include: {
-                        user: {
-                            select: {
-                                id: true,
-                                username: true,
-                                email: true,
+        const [total, payments] = await this.prisma.$transaction([
+            this.prisma.payment.count({ where }),
+            this.prisma.payment.findMany({
+                where,
+                skip: (page - 1) * limit,
+                take: limit,
+                orderBy: { createdAt: "desc" },
+                include: {
+                    order: {
+                        include: {
+                            user: {
+                                select: { id: true, username: true, email: true },
                             },
                         },
                     },
                 },
-            },
-        });
+            }),
+        ]);
 
         return {
             data: payments,
@@ -308,14 +255,15 @@ export class PaymentService implements IPaymentService {
 
     async checkPaymentStatus(orderId: number) {
         const payment = await this.prisma.payment.findFirst({
-            where: { orderId },
+            where: { orderId, isDeleted: false },
         });
 
         if (!payment) {
             throw new NotFoundException("Payment not found");
         }
 
-        if (payment.method == "COD") {
+        // COD payments are confirmed manually — no PayOS data to fetch
+        if (payment.method === PaymentMethod.COD) {
             return {
                 orderId,
                 status: payment.status,
@@ -323,7 +271,7 @@ export class PaymentService implements IPaymentService {
             };
         }
 
-        // Fetch live payment status from PayOS to compare with local DB
+        // Fetch live status from PayOS and compare with local record
         try {
             const payosInfo = await this.payos.paymentRequests.get(orderId);
 
